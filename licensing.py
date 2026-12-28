@@ -16,7 +16,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 APP_NAME = "EkavachFiller"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.11"
 PUBLIC_KEY_B64 = "+g145/3eOo582/QbarfwqO2oaTzdlaikxZSxI9j8DRY="
 
 
@@ -75,12 +75,12 @@ def verify(key_text: str):
 
 
 # TEMPORARY: set to True before distributing to enforce licence keys.
-ENFORCE_LICENSE = True
+ENFORCE_LICENSE = False
 
 
 def status():
     if not ENFORCE_LICENSE:
-        return True, "Licensing disabled (development mode)", None
+        return True, "Unlocked (no license key required)", None
     path = license_path()
     if not path.exists():
         return False, "Not activated.", None

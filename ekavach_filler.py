@@ -21,6 +21,7 @@ from pathlib import Path
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
+import esanjeevani
 import history
 import licensing
 import updater
@@ -29,7 +30,9 @@ import vault
 BASE = licensing.user_dir()          # writable per-user data folder (config, screenshots)
 CONFIG_FILE = BASE / "config.json"
 TASKS = ["1. CBAC form  (Pending CBAC List)",
-         "2. Personal history + examination  (NCD Screening - CSV optional)"]
+         "2. Full Screening  (NCD Screening - complete remaining steps)",
+         "3. Full Screening + CBAC  (Pending CBAC -> NCD Screening)",
+         "4. eSanjeevani  (Add Patient + Save as Draft)"]
 LOGIN_URL = "https://ekavach.nhm.up.gov.in/imtecho-ui/"
 BROWSER_NAMES = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}
 BROWSER_CHOICES = {"Automatic (Chrome, else Edge)": "auto", "Google Chrome": "chrome", "Microsoft Edge": "msedge"}
@@ -39,6 +42,18 @@ BROWSER_CHOICES = {"Automatic (Chrome, else Edge)": "auto", "Google Chrome": "ch
 #   checks : tick-boxes (ticked only if the CSV says yes)   status : CSV column holding the clinical status
 _S2 = ("SUSPECTED", "NO_ABNORMALITY")
 _S3 = ("SUSPECTED", "CONFIRMED", "NO_ABNORMALITY")
+NORMAL_EXAM_DEFAULTS = {
+    "fasting": "82",
+    "pp": "82",
+    "random": "82",
+    "glucoseDone": "no",
+    "sys": "120",
+    "dia": "80",
+    "hr": "72",
+    "height": "160",
+    "weight": "58",
+    "copd": "0",
+}
 CLINICAL = [
     {"label": "Hypertension", "pane": "hypertension-main", "dto": "hypertensionDto", "ok": _S2,
      "num": {"systolicBloodPressure": (40, 300), "diastolicBloodPressure": (20, 200), "heartRate": (20, 250)},
@@ -111,6 +126,7 @@ DEFAULT_CONFIG = {
     "password": "",
     "review_before_submit": False,
     "max_patients": 5,
+    "cooldown_sec": 3,
     "headless": False,
     "browser": "auto",
     "batch": {},
@@ -165,6 +181,13 @@ class Runner:
         self.confirm = confirm          # callable(patient_label) -> "submit" | "skip" | "stop"
         self.stop = stop or threading.Event()
         self.pg = None
+        self.run_records = []
+
+    def _cooldown(self, extra=0):
+        secs = max(0.0, float(self.cfg.get("cooldown_sec", 3) or 0) + extra)
+        if secs > 0 and not self.stop.is_set():
+            self.log(f"  Cooling down {secs:g}s...")
+            self.stop.wait(secs)
 
     # ---- navigation -------------------------------------------------------
     def login(self):
@@ -230,24 +253,138 @@ class Runner:
         pg.wait_for_selector(wait_sel, timeout=90000)
         pg.wait_for_timeout(500)
 
+    def search_list(self, query):
+        """Search the current NCD list (Pending CBAC or NCD Screening) by Ekavach ID or Family ID."""
+        q = (query or "").strip()
+        if not q:
+            return
+        by = "familyId" if (q.upper().startswith("FM") or "/" in q) else "memberId"
+        self.log(f"Searching list by {'Family ID' if by == 'familyId' else 'Ekavach ID'}: {q}")
+        self.pg.locator(f"input[name=search][value={by}]").first.evaluate("e => e.click()")
+        self.pg.wait_for_timeout(400)
+        self.pg.locator("input[name=searchString]").first.fill(q)
+        self.pg.locator("button.search-filter").first.evaluate("e => e.click()")
+        self.pg.wait_for_timeout(2500)
+
     def pending_rows(self):
         """[(ekavach_id, patient_name)] for visible rows in the pending tab."""
         return self.pg.evaluate("""()=>[...document.querySelectorAll('tbody tr')]
             .filter(r=>r.offsetParent && /Fill CBAC/.test(r.innerText))
-            .map(r=>{const c=r.querySelectorAll('td');return [c[1].innerText.trim(), c[0].innerText.trim()]})""")
+            .map(r=>{const c=r.querySelectorAll('td');
+                const off=/^\\d+$/.test(c[0].innerText.trim())?1:0;
+                return [c[1+off].innerText.trim(), c[0+off].innerText.trim()]})""")
 
     def click_fill(self, eid):
         row = self.pg.locator("tbody tr:visible", has_text=eid).first
         row.locator("button:has-text('Fill CBAC')").click()
-        self.pg.wait_for_selector("select[name=insuranceScheme]", timeout=90000)
+        self.pg.wait_for_selector("select[name=insuranceScheme], input[name=cbacScore], input[type=radio]", timeout=90000)
         self.pg.wait_for_timeout(1500)
 
     # ---- form filling -----------------------------------------------------
-    def rec(self, eid, name, status, score="", msg="", answers=None):
+    def rec(self, eid, name, status, score="", msg="", answers=None, task_type=""):
+        self.run_records.append({
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "task": task_type,
+            "eid": eid,
+            "name": name,
+            "status": status,
+            "score": str(score),
+            "msg": msg,
+        })
         try:
             history.add(self.cfg.get("username", ""), eid, name, status, score, msg, answers)
         except Exception as e:  # history must never break a run
             self.log(f"  (could not write history: {e})")
+
+    def export_run_excel(self):
+        if not self.run_records:
+            return None
+        reports_dir = BASE / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        out = reports_dir / f"ekavach_report_{time.strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
+        try:
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill
+        except Exception as e:
+            self.log(f"Could not export Excel proof (openpyxl missing: {e})")
+            return None
+
+        wb = openpyxl.Workbook()
+        hdr_font = Font(bold=True, color="FFFFFF")
+        hdr_fill = PatternFill("solid", fgColor="1F4E78")
+
+        def write_sheet(ws, headers, rows):
+            ws.append(headers)
+            for cell in ws[1]:
+                cell.font = hdr_font
+                cell.fill = hdr_fill
+            for r in rows:
+                ws.append(r)
+            for col in ws.columns:
+                w = max((len(str(c.value or "")) for c in col), default=10)
+                ws.column_dimensions[col[0].column_letter].width = min(w + 3, 60)
+
+        cbac = [r for r in self.run_records if r["task"] == "CBAC"]
+        ncd = [r for r in self.run_records if r["task"] == "NCD Screening"]
+        esanj = [r for r in self.run_records if r["task"] == "eSanjeevani"]
+
+        ws_sum = wb.active
+        ws_sum.title = "Summary"
+        def counts(recs):
+            sub = sum(1 for r in recs if r["status"] == "Submitted")
+            fail = sum(1 for r in recs if r["status"] in ("Failed", "Error"))
+            skip = sum(1 for r in recs if r["status"] == "Skipped")
+            dry = sum(1 for r in recs if r["status"] == "Dry run")
+            return sub, fail, skip, dry
+
+        c_sub, c_fail, c_skip, c_dry = counts(cbac)
+        n_sub, n_fail, n_skip, n_dry = counts(ncd)
+        e_sub, e_fail, e_skip, e_dry = counts(esanj)
+        sum_rows = [
+            ["Generated At", time.strftime("%Y-%m-%d %H:%M:%S")],
+            ["Portal User", self.cfg.get("username", "")],
+            ["Task", self.cfg.get("task", "cbac")],
+            ["Search ID", self.cfg.get("search_id", "") or "-"],
+            ["CBAC - Submitted", c_sub],
+            ["CBAC - Failed/Error", c_fail],
+            ["CBAC - Skipped", c_skip],
+            ["CBAC - Dry run", c_dry],
+            ["NCD Screening - Submitted", n_sub],
+            ["NCD Screening - Failed/Error", n_fail],
+            ["NCD Screening - Skipped", n_skip],
+            ["NCD Screening - Dry run", n_dry],
+            ["eSanjeevani - Submitted", e_sub],
+            ["eSanjeevani - Failed/Error", e_fail],
+            ["eSanjeevani - Dry run", e_dry],
+            ["Total Entries", len(self.run_records)],
+        ]
+        write_sheet(ws_sum, ["Metric", "Value"], sum_rows)
+
+        if cbac:
+            ws_c = wb.create_sheet("CBAC")
+            write_sheet(
+                ws_c,
+                ["S.No", "Timestamp", "Ekavach ID", "Patient Name", "Status", "CBAC Score", "Notes / Error"],
+                [[i, r["ts"], r["eid"], r["name"], r["status"], r["score"], r["msg"]] for i, r in enumerate(cbac, 1)],
+            )
+        if ncd:
+            ws_n = wb.create_sheet("NCD Screening")
+            write_sheet(
+                ws_n,
+                ["S.No", "Timestamp", "Ekavach ID", "Patient Name", "Status", "BMI", "Steps / Notes"],
+                [[i, r["ts"], r["eid"], r["name"], r["status"], r["score"], r["msg"]] for i, r in enumerate(ncd, 1)],
+            )
+        if esanj:
+            ws_e = wb.create_sheet("eSanjeevani")
+            write_sheet(
+                ws_e,
+                ["S.No", "Timestamp", "Reference / ID", "Patient Name", "Status", "Complaint", "Details / Error"],
+                [[i, r["ts"], r["eid"], r["name"], r["status"], r["score"], r["msg"]] for i, r in enumerate(esanj, 1)],
+            )
+
+        wb.save(out)
+        self.log(f"Excel proof saved: {out}")
+        return out
 
     def fill_form(self, eid):
         pg, d = self.pg, self.cfg["defaults"]
@@ -260,29 +397,70 @@ class Runner:
             if val == "":
                 continue
             sel = pg.locator(f"select[name={name}]")
+            if not sel.count():
+                continue
+            first_sel = sel.first
+            if not first_sel.is_visible():
+                continue
             answers[name] = val
             if val.upper() == "FIRST":  # first real option (e.g. waist differs by gender)
-                val = sel.locator("option").nth(1).get_attribute("value")
-                sel.select_option(value=val, timeout=3000)
+                if first_sel.locator("option").count() > 1:
+                    val = first_sel.locator("option").nth(1).get_attribute("value")
+                    first_sel.select_option(value=val, timeout=3000)
                 continue
             try:
-                sel.select_option(value=val, timeout=3000)
+                first_sel.select_option(value=val, timeout=3000)
             except Exception:  # allow the visible label too ("Never", "Yes", ...)
-                sel.select_option(label=val, timeout=3000)
+                try:
+                    first_sel.select_option(label=val, timeout=3000)
+                except Exception:
+                    pass
+
+        # Auto-fill any other required/visible dropdowns not explicitly configured (e.g. Mental Health PHQ-2)
+        explicitly_skipped = [k for k, v in d["selects"].items() if ov.get(k, v) == ""]
+        extra_selects = pg.evaluate("""([skip, ov]) => {
+            const skipSet = new Set(skip);
+            const filled = {};
+            for (const e of document.querySelectorAll('select')) {
+                const name = e.getAttribute('name') || '';
+                const model = (e.getAttribute('ng-model') || '').split('.').pop();
+                const key = name || model;
+                if (!key) continue;
+                const isReq = e.required || e.hasAttribute('required') || e.classList.contains('ng-invalid');
+                if (skipSet.has(name) && !isReq) continue;
+                if (!e.offsetParent && !isReq) continue;
+                if (e.selectedIndex > 0 && e.value) continue;
+                if (e.options.length <= 1) continue;
+                const want = (ov[name] ?? ov[model] ?? '').trim();
+                let idx = 1;
+                if (want) {
+                    const found = [...e.options].findIndex((o, k) => k > 0 && (o.value === want || o.text.trim().toLowerCase() === want.toLowerCase()));
+                    if (found > 0) idx = found;
+                }
+                e.selectedIndex = idx;
+                e.dispatchEvent(new Event('change', {bubbles: true}));
+                try { if (window.jQuery) window.jQuery(e).trigger('chosen:updated'); } catch (_) {}
+                filled[key] = e.options[idx].text.trim();
+            }
+            return filled;
+        }""", [explicitly_skipped, ov])
+        answers.update(extra_selects)
 
         # "Do you have any of the following problems?" -> None
         if d.get("issues_none", True):
             box = pg.locator("input[type=checkbox][ng-model='ncdmd.cbac.issues.none']")
-            if not box.is_checked():
-                box.evaluate("e => e.click()")  # styled label overlays the real input
-                if not box.is_checked():
+            if box.count() and not box.first.is_checked():
+                box.first.evaluate("e => e.click()")  # styled label overlays the real input
+                if not box.first.is_checked():
                     raise RuntimeError("could not tick 'None' checkbox")
 
         # text fields
         for key, model in (("address1", "ncdmd.cbac.address1"), ("address2", "ncdmd.cbac.address2")):
             v = ov.get(key, d.get(key, ""))
             if v:
-                pg.locator(f"input[ng-model='{model}']").fill(v)
+                loc = pg.locator(f"input[ng-model='{model}']")
+                if loc.count() and loc.first.is_visible():
+                    loc.first.fill(v)
 
         # radios
         default_radio = to_bool_str(d.get("radio", "no"))
@@ -295,19 +473,28 @@ class Runner:
                 continue  # question not shown for this patient
             val = to_bool_str(ov[name]) if name in ov else default_radio
             answers[name] = "Yes" if val == "true" else "No"
-            r = pg.locator(f"input[type=radio][name='{name}'][value='{val}']")
+            alts = ("true", "yes", "1") if val == "true" else ("false", "no", "0")
+            r = None
+            for cand in alts:
+                loc = pg.locator(f"input[type=radio][name='{name}'][value='{cand}']")
+                if loc.count():
+                    r = loc.first
+                    break
+            if r is None:
+                continue
             r.evaluate("e => e.click()")  # DOM click: immune to overlapping labels
             if not r.is_checked():
                 raise RuntimeError(f"could not set radio '{name}'")
 
-        # Safety net: refuse to submit if any Yes/No group is still unanswered.
+        # Safety net: refuse to submit if any visible Yes/No group is still unanswered.
         missing = pg.evaluate("""()=>{const g={};document.querySelectorAll('input[type=radio]').forEach(r=>{
-            if(r.name){g[r.name]=g[r.name]||r.checked}; if(r.checked)g[r.name]=true});
+            if(!r.name||!r.offsetParent)return; g[r.name]=g[r.name]||r.checked; if(r.checked)g[r.name]=true});
             return Object.keys(g).filter(k=>!g[k])}""")
         if missing:
             raise RuntimeError("unanswered questions: " + ", ".join(missing))
         pg.wait_for_timeout(400)
-        score = pg.locator("input[name=cbacScore]").input_value()
+        score_loc = pg.locator("input[name=cbacScore]")
+        score = score_loc.first.input_value() if score_loc.count() else ""
         return score, answers
 
     def submit(self, eid):
@@ -347,19 +534,31 @@ class Runner:
         cnt = "()=>[...document.querySelectorAll('tbody tr')].filter(r=>r.offsetParent&&r.querySelector('button.dropdown-toggle')).length"
         before = pg.evaluate(cnt)
         for _ in range(3):
+            if self.stop.is_set():
+                return False
             pg.evaluate("()=>{for(const e of document.querySelectorAll('*')){if(e.scrollHeight>e.clientHeight+20"
                         "&&getComputedStyle(e).overflowY!='visible')e.scrollTop=e.scrollHeight}"
                         "window.scrollTo(0,document.body.scrollHeight)}")
-            pg.wait_for_timeout(2500)
-            if pg.evaluate(cnt) > before:
-                return True
+            for _ in range(8):
+                if self.stop.is_set():
+                    return False
+                pg.wait_for_timeout(300)
+                if pg.evaluate(cnt) > before:
+                    return True
         return False
 
     def screening_rows(self):
-        """[(ekavach_id, name)] of NCD Screening rows whose Examine button is enabled."""
+        """[(ekavach_id, name)] of NCD Screening rows whose CBAC is done and Examine button is enabled."""
         return self.pg.evaluate("""()=>[...document.querySelectorAll('tbody tr')]
-            .filter(r=>r.offsetParent && r.querySelector('button.dropdown-toggle:not(.disabled)'))
-            .map(r=>{const c=r.querySelectorAll('td');return [c[1].innerText.trim(), c[0].innerText.trim()]})""")
+            .filter(r=>{
+                if(!r.offsetParent || !r.querySelector('button.dropdown-toggle:not(.disabled)')) return false;
+                const c=r.querySelectorAll('td');
+                if(c.length>10 && c[9].innerText.trim().toUpperCase()!=='YES') return false;
+                return true;
+            })
+            .map(r=>{const c=r.querySelectorAll('td');
+                const off=/^\\d+$/.test(c[0].innerText.trim())?1:0;
+                return [c[1+off].innerText.trim(), c[0+off].innerText.trim()]})""")
 
     def open_exam_tab(self, eid):
         pg = self.pg
@@ -394,10 +593,12 @@ class Runner:
                 self.log(f"  Using height {got[0]} cm / weight {got[1]} kg recorded on the portal")
             elif ov.get("_batch_height") and ov.get("_batch_weight"):
                 ov["height"], ov["weight"] = ov["_batch_height"], ov["_batch_weight"]
-                self.log(f"  Portal has no height/weight - using your batch values {ov['height']} cm / {ov['weight']} kg")
+                b = self.cfg.get("batch") or {}
+                src = "batch" if (b.get("enabled") and b.get("height") and b.get("weight")) else "normal default"
+                self.log(f"  Portal has no height/weight - using {src} values {ov['height']} cm / {ov['weight']} kg")
             else:
-                raise RuntimeError("no height/weight on the portal for this patient (shows N.A) - enter them in "
-                                   "'Batch readings' (or a CSV); they are never invented")
+                ov["height"], ov["weight"] = NORMAL_EXAM_DEFAULTS["height"], NORMAL_EXAM_DEFAULTS["weight"]
+                self.log(f"  Portal has no height/weight - using normal default values {ov['height']} cm / {ov['weight']} kg")
         try:
             h, w = float(ov.get("height", "")), float(ov.get("weight", ""))
         except ValueError:
@@ -678,31 +879,32 @@ class Runner:
         return result(True)
 
     def apply_batch(self, eid):
-        """Operator-entered batch readings (Batch readings window), used where the CSV has no value."""
+        """Apply normal default readings (and operator-entered batch readings when enabled) where the CSV has no value."""
         b = self.cfg.get("batch") or {}
-        if not b.get("enabled"):
-            return
+        use_batch = bool(b.get("enabled"))
+
+        def val(k):
+            v = b.get(k) if use_batch else ""
+            return str(v).strip() if v not in (None, "") else NORMAL_EXAM_DEFAULTS[k]
+
         ov = self.overrides.setdefault(eid, {})
         no = "No Abnormality Detected"
-        vals = {"anyIssuesInMouth": "no", "restrictedMouthOpening": "no", "oralStatus": no,
-                "cough": "no", "copdSeverity": b.get("copd", "0"), "breastStatus": no, "cervicalStatus": no}
+        vals = {
+            "anyIssuesInMouth": "no", "restrictedMouthOpening": "no", "oralStatus": no,
+            "cough": "no", "copdSeverity": val("copd"), "breastStatus": no, "cervicalStatus": no,
+            "fastingBloodSugar": val("fasting"), "postPrandialBloodSugar": val("pp"),
+            "bloodSugar": val("random"), "isRdk": val("glucoseDone"), "diabetesStatus": no,
+            "systolicBloodPressure": val("sys"), "diastolicBloodPressure": val("dia"),
+            "heartRate": val("hr"), "hypertensionStatus": no,
+        }
         for k in ("sizeChange", "colorChange", "painInBreast", "nippleNotOnSameLevel", "anyRetractionOfNipple",
                   "lymphadenopathy", "dischargeFromNipple", "excessiveBleedingDuringPeriods", "bleedingBetweenPeriods",
                   "postmenopausalBleeding", "bleedingAfterIntercourse", "excessiveSmellingVaginalDischarge",
                   "trainedViaExamination", "excessiveDischarge"):
             vals[k] = "no"
-        # The portal makes Random sugar mandatory even when "Blood Glucose Test Done" = No, so the operator's own
-        # typed sugar values are always applied; the Yes/No answer is passed on exactly as the operator chose it.
-        if b.get("random"):
-            vals.update(fastingBloodSugar=b.get("fasting"), postPrandialBloodSugar=b.get("pp"),
-                        bloodSugar=b.get("random"), isRdk=b.get("glucoseDone", "no"), diabetesStatus=no)
-        if all(b.get(k) for k in ("sys", "dia", "hr")):
-            vals.update(systolicBloodPressure=b["sys"], diastolicBloodPressure=b["dia"], heartRate=b["hr"],
-                        hypertensionStatus="No Abnormality Detected")
-        # height/weight typed by the operator: used only if the portal has none recorded for the patient
-        if b.get("height") and b.get("weight"):
-            ov.setdefault("_batch_height", b["height"])
-            ov.setdefault("_batch_weight", b["weight"])
+        # height/weight: used only if the portal has none recorded for the patient
+        ov.setdefault("_batch_height", val("height"))
+        ov.setdefault("_batch_weight", val("weight"))
         for k, v in vals.items():
             if v not in (None, "") and k not in ov:
                 ov[k] = str(v)
@@ -710,29 +912,28 @@ class Runner:
     def run_exam(self):
         done, failed = [], []
         limit = int(self.cfg.get("max_patients") or 0) or 10**9
+        search_id = (self.cfg.get("search_id") or "").strip()
         self.open_pending_list("NCD Screening", "button.dropdown-toggle:visible")
-        self.pg.wait_for_timeout(4000)  # let the list finish rendering
+        self.pg.wait_for_timeout(3000)  # let the list finish rendering
+        if search_id:
+            self.search_list(search_id)
         if self.overrides:   # only your chosen patients -> load just until they show
             self.load_all_rows(want=list(self.overrides))
-        b = self.cfg.get("batch") or {}
-        if not b.get("enabled") or not b.get("random"):
-            self.log("NOTE: no Random sugar value is set in 'Batch readings' (or batch is switched off). The portal "
-                     "requires one, so patients waiting at Diabetes will stop there. Open Batch readings, enter "
-                     "your values, tick 'Use these batch readings' and Save.")
         eligible = dict(self.screening_rows())
         total = self.pg.evaluate("()=>[...document.querySelectorAll('tbody tr')].filter(r=>r.offsetParent&&r.querySelector('button.dropdown-toggle')).length")
         self.log(f"NCD Screening list: {total} patient(s) shown, {len(eligible)} can be examined "
                  f"(the rest have a greyed-out Examine button = already examined).")
-        if not eligible and not self.overrides:
+        if not eligible and not self.overrides and not search_id:
             self.log("None of the first patients is waiting - scrolling down the list for more...")
         elif not eligible:
-            self.log("Nothing to do: no patient in this account's NCD Screening list is waiting for examination. "
-                     "If you expected some, open the list in the browser and check the Examine buttons.")
+            self.log("Nothing to do: no matching patient in this account's NCD Screening list is waiting for examination.")
         def lazy_candidates():
             # no CSV: work through the list as it loads (10 more patients appear each time we scroll), instead of
             # loading all ~600 first. Stops as soon as Max patients is reached.
             seen = set()
-            while True:
+            scrolls = 0
+            cnt_js = "()=>[...document.querySelectorAll('tbody tr')].filter(r=>r.offsetParent&&r.querySelector('button.dropdown-toggle')).length"
+            while not self.stop.is_set():
                 fresh = [r for r in self.screening_rows() if r[0] not in seen]
                 if fresh:
                     seen.add(fresh[0][0])
@@ -740,14 +941,21 @@ class Runner:
                     yield fresh[0][0]
                     continue
                 if not self.scroll_more():
+                    if not seen and not self.stop.is_set():
+                        n = self.pg.evaluate(cnt_js)
+                        self.log(f"Reached end of list ({n} patients) - no patients waiting for examination.")
                     return
+                scrolls += 1
+                if scrolls % 5 == 0:
+                    n = self.pg.evaluate(cnt_js)
+                    self.log(f"  Scanned {n} patients so far, still looking for waiting patients...")
 
         for eid in (list(self.overrides) or lazy_candidates()):
             if len(done) >= limit or self.stop.is_set():
                 break
             if eid not in eligible:
                 self.log(f"{eid}: not in the NCD Screening list (or already examined) - skipped.")
-                self.rec(eid, "", "Skipped", "", "Not available for examination")
+                self.rec(eid, "", "Skipped", "", "Not available for examination", task_type="NCD Screening")
                 continue
             name = eligible[eid]
             label = f"{name} ({eid})"
@@ -765,7 +973,7 @@ class Runner:
                     shot = BASE / f"dryrun_exam_{eid}.png"
                     tab.screenshot(path=str(shot))
                     self.log(f"  DRY RUN - not saved. Screenshot: {shot.name}")
-                    self.rec(eid, name, "Dry run", bmi, "Examination filled, not saved", answers)
+                    self.rec(eid, name, "Dry run", bmi, "Examination filled, not saved", answers, task_type="NCD Screening")
                     done.append(eid)
                     continue
                 action = "submit"
@@ -776,21 +984,25 @@ class Runner:
                     break
                 if action == "skip":
                     self.log("  Skipped (not saved).")
-                    self.rec(eid, name, "Skipped", "", "Skipped at review")
+                    self.rec(eid, name, "Skipped", "", "Skipped at review", task_type="NCD Screening")
                     continue
                 ok, msg, answers, bmi = self.drive_exam(tab, eid)
                 if ok:
                     self.log(f"  Done. {msg}")
-                    self.rec(eid, name, "Submitted", bmi, msg, answers)
+                    self.rec(eid, name, "Submitted", bmi, msg, answers, task_type="NCD Screening")
                     done.append(eid)
                 else:
                     self.log(f"  Not completed: {msg}")
-                    self.rec(eid, name, "Failed", bmi, msg, answers)
+                    self.rec(eid, name, "Failed", bmi, msg, answers, task_type="NCD Screening")
                     failed.append(eid)
             except Exception as e:
                 self.log(f"  ERROR for {label}: {e}")
-                self.rec(eid, name, "Error", bmi, str(e).splitlines()[0][:200], answers)
+                self.rec(eid, name, "Error", bmi, str(e).splitlines()[0][:200], answers, task_type="NCD Screening")
                 failed.append(eid)
+                self._cooldown(extra=5)
+            else:
+                if len(done) < limit and not self.stop.is_set():
+                    self._cooldown()
             finally:
                 if tab:
                     try:
@@ -801,6 +1013,105 @@ class Runner:
         return done, failed
 
     # ---- main loop --------------------------------------------------------
+    def run_cbac(self):
+        done, failed = [], []
+        skip = set()
+        limit = int(self.cfg.get("max_patients") or 0) or 10**9
+        search_id = (self.cfg.get("search_id") or "").strip()
+        targets = list(self.overrides) if self.overrides else None
+        while len(done) < limit and not self.stop.is_set():
+            self.open_pending_list()
+            if search_id:
+                self.search_list(search_id)
+            rows = [r for r in self.pending_rows() if r[0] not in skip]
+            if targets is not None:
+                rows = [r for r in rows if r[0] in targets and r[0] not in done]
+            if not rows:
+                self.log("No more matching pending patients.")
+                break
+            eid, name = rows[0]
+            label = f"{name} ({eid})"
+            self.log(f"Opening form: {label}")
+            score, answers = "", {}
+            try:
+                self.click_fill(eid)
+                score, answers = self.fill_form(eid)
+                self.log(f"  Filled. CBAC score on form = {score}")
+                if self.dry_run:
+                    shot = BASE / f"dryrun_{eid}.png"
+                    self.pg.screenshot(path=str(shot), full_page=True)
+                    self.log(f"  DRY RUN - not submitted. Screenshot: {shot.name}")
+                    self.rec(eid, name, "Dry run", score, "Filled, not submitted", answers, task_type="CBAC")
+                    skip.add(eid)
+                    done.append(eid)
+                    continue
+                action = "submit"
+                if self.cfg.get("review_before_submit") and self.confirm:
+                    action = self.confirm(label)
+                if action == "stop":
+                    self.log("Stopped by user.")
+                    break
+                if action == "skip":
+                    self.log("  Skipped (not submitted).")
+                    self.rec(eid, name, "Skipped", score, "Skipped at review", answers, task_type="CBAC")
+                    skip.add(eid)
+                    continue
+                if self.submit(eid):
+                    self.log("  Submitted OK.")
+                    self.rec(eid, name, "Submitted", score, "", answers, task_type="CBAC")
+                    done.append(eid)
+                else:
+                    self.log("  Submit did not complete (validation error?). Skipping.")
+                    self.rec(eid, name, "Failed", score, "Submit did not complete", answers, task_type="CBAC")
+                    failed.append(eid)
+                    skip.add(eid)
+            except Exception as e:  # keep going with the next patient
+                self.log(f"  ERROR for {label}: {e}")
+                self.rec(eid, name, "Error", score, str(e).splitlines()[0][:200], answers, task_type="CBAC")
+                failed.append(eid)
+                skip.add(eid)
+                self._cooldown(extra=5)
+                continue
+            if len(done) < limit and not self.stop.is_set():
+                self._cooldown()
+        self.log(f"CBAC finished. Submitted/filled: {len(done)}, failed: {len(failed)}.")
+        return done, failed
+
+    def run_esanjeevani(self):
+        done, failed = [], []
+        limit = int(self.cfg.get("max_patients") or 0) or 10**9
+        rows = list(self.overrides.values()) if self.overrides else [dict(esanjeevani.DEFAULTS)]
+        esanjeevani.login(self.pg, self.cfg["username"], self.cfg["password"], self.log)
+        for idx, row in enumerate(rows[:limit], 1):
+            if self.stop.is_set():
+                break
+            name = (row.get("first_name") or row.get("firstName") or esanjeevani.DEFAULTS["first_name"]).strip()
+            eid = (row.get("ekavach_id") or f"ESJ-{idx}").strip()
+            self.log(f"eSanjeevani [{idx}]: adding patient {name}...")
+            try:
+                esanjeevani.open_add_patient_form(self.pg)
+                v = esanjeevani.fill_patient_details(self.pg, row)
+                if self.dry_run:
+                    shot = BASE / f"dryrun_esanjeevani_{name}.png"
+                    self.pg.screenshot(path=str(shot), full_page=True)
+                    self.log(f"  DRY RUN - not saved. Screenshot: {shot.name}")
+                    self.rec(eid, name, "Dry run", v["complaint"], "Add Patient filled, not saved", v, task_type="eSanjeevani")
+                    done.append(eid)
+                else:
+                    esanjeevani.fill_case_and_save_draft(self.pg, v, self.log)
+                    self.rec(eid, name, "Submitted", v["complaint"], f"Draft saved ({v['speciality']})", v, task_type="eSanjeevani")
+                    done.append(eid)
+            except Exception as e:
+                self.log(f"  ERROR for {name}: {e}")
+                self.rec(eid, name, "Error", "", str(e).splitlines()[0][:200], task_type="eSanjeevani")
+                failed.append(eid)
+                self._cooldown(extra=5)
+                continue
+            if idx < min(len(rows), limit) and not self.stop.is_set():
+                self._cooldown()
+        self.log(f"eSanjeevani finished. Saved/filled: {len(done)}, failed: {len(failed)}.")
+        return done, failed
+
     def run(self):
         ok, msg, _ = licensing.status()
         if not ok:
@@ -825,68 +1136,23 @@ class Runner:
             self.pg = browser.new_page(viewport={"width": 1600, "height": 900})
             self.pg.set_default_timeout(90000)
             try:
+                task = self.cfg.get("task", "cbac")
+                if task == "esanjeevani":
+                    return self.run_esanjeevani()
                 self.login()
-                if self.cfg.get("task") == "exam":
+                if task == "exam":
                     return self.run_exam()
-                skip = set()
-                limit = int(self.cfg.get("max_patients") or 0) or 10**9
-                targets = list(self.overrides) if self.overrides else None
-                while len(done) < limit and not self.stop.is_set():
-                    self.open_pending_list()
-                    rows = [r for r in self.pending_rows() if r[0] not in skip]
-                    if targets is not None:
-                        rows = [r for r in rows if r[0] in targets and r[0] not in done]
-                    if not rows:
-                        self.log("No more matching pending patients.")
-                        break
-                    eid, name = rows[0]
-                    label = f"{name} ({eid})"
-                    self.log(f"Opening form: {label}")
-                    score, answers = "", {}
-                    try:
-                        self.click_fill(eid)
-                        score, answers = self.fill_form(eid)
-                        self.log(f"  Filled. CBAC score on form = {score}")
-                        if self.dry_run:
-                            shot = BASE / f"dryrun_{eid}.png"
-                            self.pg.screenshot(path=str(shot), full_page=True)
-                            self.log(f"  DRY RUN - not submitted. Screenshot: {shot.name}")
-                            self.rec(eid, name, "Dry run", score, "Filled, not submitted", answers)
-                            skip.add(eid)
-                            done.append(eid)
-                            continue
-                        action = "submit"
-                        if self.cfg.get("review_before_submit") and self.confirm:
-                            action = self.confirm(label)
-                        if action == "stop":
-                            self.log("Stopped by user.")
-                            break
-                        if action == "skip":
-                            self.log("  Skipped (not submitted).")
-                            self.rec(eid, name, "Skipped", score, "Skipped at review", answers)
-                            skip.add(eid)
-                            continue
-                        if self.submit(eid):
-                            self.log("  Submitted OK.")
-                            self.rec(eid, name, "Submitted", score, "", answers)
-                            done.append(eid)
-                        else:
-                            self.log("  Submit did not complete (validation error?). Skipping.")
-                            self.rec(eid, name, "Failed", score, "Submit did not complete", answers)
-                            failed.append(eid)
-                            skip.add(eid)
-                    except Exception as e:  # keep going with the next patient
-                        self.log(f"  ERROR for {label}: {e}")
-                        self.rec(eid, name, "Error", score, str(e).splitlines()[0][:200], answers)
-                        failed.append(eid)
-                        skip.add(eid)
+                if task == "full":
+                    d1, f1 = self.run_cbac()
+                    d2, f2 = ([], []) if self.stop.is_set() else self.run_exam()
+                    return d1 + d2, f1 + f2
+                return self.run_cbac()
             except PWTimeout:
                 raise RuntimeError("The eKavach portal is responding very slowly - a page did not load within the "
                                    "waiting time (up to 90 s). Nothing was lost; please try again in a few minutes.")
             finally:
+                self.export_run_excel()
                 browser.close()
-        self.log(f"Finished. Submitted/filled: {len(done)}, failed: {len(failed)}.")
-        return done, failed
 
 
 # ---------------------------------------------------------------------------
@@ -947,20 +1213,46 @@ def run_gui():
     ttk.Combobox(ir, textvariable=browser_v, values=list(BROWSER_CHOICES), state="readonly", width=26).pack(side="left", padx=4)
     row("Health infrastructure name", ir, 2)
     task_v = tk.StringVar(value=TASKS[0])
+    cool_v = tk.StringVar(value=str(cfg.get("cooldown_sec", 3)))
     mt = ttk.Frame(frm)
-    ttk.Entry(mt, textvariable=max_v, width=8).pack(side="left")
-    ttk.Label(mt, text="   Task:").pack(side="left")
-    ttk.Combobox(mt, textvariable=task_v, values=TASKS, state="readonly", width=48).pack(side="left", padx=4)
+    ttk.Entry(mt, textvariable=max_v, width=6).pack(side="left")
+    ttk.Label(mt, text="  Cooldown (s):").pack(side="left")
+    ttk.Entry(mt, textvariable=cool_v, width=5).pack(side="left", padx=2)
+    ttk.Label(mt, text="  Task:").pack(side="left")
+    task_cb = ttk.Combobox(mt, textvariable=task_v, values=TASKS, state="readonly", width=44)
+    task_cb.pack(side="left", padx=4)
+
+    def on_task_pick(*_):
+        esj_user = load_config().get("esanjeevani_user", "")
+        if task_v.get() == TASKS[3]:
+            if esj_user:
+                user_v.set(esj_user)
+                pw_v.set(vault.get_password(esj_user))
+            else:
+                user_v.set("")
+                pw_v.set("")      # type the eSanjeevani login once; it is remembered
+        elif esj_user and user_v.get().strip() == esj_user:
+            others = [x for x in vault.usernames() if x != esj_user]
+            if others:
+                user_v.set(others[0])
+                pw_v.set(vault.get_password(others[0]))
+
+    task_cb.bind("<<ComboboxSelected>>", on_task_pick)
     row("Max patients (0 = all)", mt, 3)
     csv_row = ttk.Frame(frm)
     ttk.Entry(csv_row, textvariable=csv_v).pack(side="left", fill="x", expand=True)
     ttk.Button(csv_row, text="Browse…", command=lambda: csv_v.set(
         filedialog.askopenfilename(filetypes=[("CSV", "*.csv")]) or csv_v.get())).pack(side="left", padx=4)
     row("Patient answers CSV (optional)", csv_row, 4)
-    ttk.Checkbutton(frm, text="Pause to review each form before submitting",
-                    variable=review_v).grid(row=5, column=1, sticky="w")
-    ttk.Checkbutton(frm, text="Dry run (fill + screenshot, never submit)",
-                    variable=dry_v).grid(row=6, column=1, sticky="w")
+    search_v = tk.StringVar(value=cfg.get("search_id", ""))
+    sr_row = ttk.Frame(frm)
+    ttk.Entry(sr_row, textvariable=search_v).pack(side="left", fill="x", expand=True)
+    ttk.Label(sr_row, text="  (e.g. A330048463N or FM/2023/...)", foreground="#555").pack(side="left")
+    row("Search Ekavach / Family ID", sr_row, 5)
+    chk_row = ttk.Frame(frm)
+    ttk.Checkbutton(chk_row, text="Pause to review before submitting", variable=review_v).pack(side="left")
+    ttk.Checkbutton(chk_row, text="Dry run (fill + screenshot, never submit)", variable=dry_v).pack(side="left", padx=14)
+    chk_row.grid(row=6, column=1, sticky="w")
     frm.columnconfigure(1, weight=1)
 
     logbox = scrolledtext.ScrolledText(frm, height=18, state="disabled")
@@ -1177,15 +1469,13 @@ def run_gui():
         f = ttk.Frame(w, padding=12)
         f.pack(fill="both", expand=True)
         b = load_config().get("batch") or {}
-        ttk.Label(f, wraplength=430, text="Values YOU enter from your test records. They are applied to every "
-                  "Task-2 patient that has no value in the CSV, for Diabetes, Oral, Breast, Cervical and COPD. "
-                  "Hypertension is only filled if all three BP fields are given. Height/weight are used only for "
-                  "patients whose portal shows N.A.").grid(row=0, column=0, columnspan=2, sticky="w")
-        v = {k: tk.StringVar(value=b.get(k) or d) for k, d in
-             (("fasting", "82"), ("pp", "82"), ("random", "82"), ("sys", ""), ("dia", ""), ("hr", ""),
-              ("height", ""), ("weight", ""))}
-        labels = (("fasting", "Fasting blood sugar"), ("pp", "Post-prandial sugar"), ("random", "Random sugar (mandatory)"),
-                  ("sys", "Systolic BP (optional)"), ("dia", "Diastolic BP (optional)"), ("hr", "Heart rate (optional)"),
+        ttk.Label(f, wraplength=430, text="Normal default values are used automatically in Task 2 when no CSV is "
+                  "provided. Tick 'Use these batch readings in Task 2' below if you want to override those defaults "
+                  "with custom values. Height/weight are used only for patients whose portal shows N.A.").grid(row=0, column=0, columnspan=2, sticky="w")
+        v = {k: tk.StringVar(value=b.get(k) or NORMAL_EXAM_DEFAULTS[k]) for k in
+             ("fasting", "pp", "random", "sys", "dia", "hr", "height", "weight")}
+        labels = (("fasting", "Fasting blood sugar"), ("pp", "Post-prandial sugar"), ("random", "Random sugar"),
+                  ("sys", "Systolic BP"), ("dia", "Diastolic BP"), ("hr", "Heart rate"),
                   ("height", "Height cm (only if portal has none)"), ("weight", "Weight kg (only if portal has none)"))
         for i, (k, lab) in enumerate(labels, start=1):
             ttk.Label(f, text=lab).grid(row=i, column=0, sticky="w", pady=2)
@@ -1227,11 +1517,17 @@ def run_gui():
     stop_btn = ttk.Button(btns, text="Stop", state="disabled")
     ok_btn = ttk.Button(btns, text="Submit this form", state="disabled")
     skip_btn = ttk.Button(btns, text="Skip", state="disabled")
+    def open_reports_folder():
+        d = BASE / "reports"
+        d.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(d))
+
     lic_btn = ttk.Button(btns, text="License / About", command=lambda: license_window())
     admin_btn = ttk.Button(btns, text="Admin", command=admin_window)
+    reports_btn = ttk.Button(btns, text="Reports", command=open_reports_folder)
     upd_btn = ttk.Button(btns, text="Check for updates", command=lambda: check_updates(True))
     batch_btn = ttk.Button(btns, text="Batch readings", command=batch_window)
-    for b in (start_btn, ok_btn, skip_btn, stop_btn, batch_btn, lic_btn, admin_btn, upd_btn):
+    for b in (start_btn, ok_btn, skip_btn, stop_btn, batch_btn, reports_btn, lic_btn, admin_btn, upd_btn):
         b.pack(side="left", padx=4)
 
     def decide(v):
@@ -1263,19 +1559,28 @@ def run_gui():
     def start():
         c = load_config()
         c.update(username=user_v.get().strip(), password=pw_v.get(), health_infra=infra_v.get().strip(),
+                 search_id=search_v.get().strip(),
                  review_before_submit=review_v.get(), browser=BROWSER_CHOICES.get(browser_v.get(), "auto"))
         try:
             c["max_patients"] = int(max_v.get() or 0)
         except ValueError:
             return messagebox.showerror("Error", "Max patients must be a number")
+        try:
+            c["cooldown_sec"] = max(0.0, float(cool_v.get() or 0))
+        except ValueError:
+            return messagebox.showerror("Error", "Cooldown (s) must be a number")
         if not c["username"] or not c["password"]:
             return messagebox.showerror("Error", "Enter username and password")
+        if task_v.get() == TASKS[3]:
+            c["esanjeevani_user"] = c["username"]      # remember which saved login is eSanjeevani
         save_config({**c, "password": ""})   # never store the password in config.json
         if remember_v.get():
             vault.save(c["username"], c["password"])
             user_cb.config(values=vault.usernames())
         overrides = load_overrides(csv_v.get()) if csv_v.get() else None
-        c["task"] = "exam" if task_v.get() == TASKS[1] else "cbac"
+        c["task"] = ("esanjeevani" if task_v.get() == TASKS[3]
+                     else ("full" if task_v.get() == TASKS[2]
+                           else ("exam" if task_v.get() == TASKS[1] else "cbac")))
         stop_evt.clear()
         start_btn.config(state="disabled")
         stop_btn.config(state="normal")
@@ -1297,7 +1602,17 @@ def run_cli(args):
         cfg["password"] = args.password
     elif cfg["username"] and not cfg["password"]:
         cfg["password"] = vault.get_password(cfg["username"])
+    if args.task == "esanjeevani" and not args.user:
+        # eSanjeevani is a different account from eKavach (same as picking the task in the window)
+        cfg["username"] = cfg.get("esanjeevani_user", "")
+        cfg["password"] = vault.get_password(cfg["username"]) if cfg["username"] else ""
+        if not cfg["password"]:
+            raise SystemExit("No saved eSanjeevani login. Use the window once, or pass --user and --password.")
     cfg["task"] = args.task
+    if getattr(args, "search_id", None):
+        cfg["search_id"] = args.search_id
+    if getattr(args, "cooldown", None) is not None:
+        cfg["cooldown_sec"] = max(0.0, args.cooldown)
     if getattr(args, "browser", None):
         cfg["browser"] = args.browser
     cfg["max_patients"] = args.max
@@ -1314,7 +1629,9 @@ if __name__ == "__main__":
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--max", type=int, default=1)
     ap.add_argument("--csv")
-    ap.add_argument("--task", choices=["cbac", "exam"], default="cbac")
+    ap.add_argument("--task", choices=["cbac", "exam", "full", "esanjeevani"], default="cbac")
+    ap.add_argument("--search-id")
+    ap.add_argument("--cooldown", type=float)
     ap.add_argument("--user")
     ap.add_argument("--password")
     ap.add_argument("--browser", choices=["auto", "chrome", "msedge"])
