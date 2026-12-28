@@ -1610,6 +1610,11 @@ def run_gui():
 
 
 def run_cli(args):
+    for stream in (sys.stdout, sys.stderr):      # patient names can be in Hindi etc.
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     cfg = load_config()
     if args.user:
         cfg["username"] = args.user
