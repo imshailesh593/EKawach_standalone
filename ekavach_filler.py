@@ -249,8 +249,23 @@ class Runner:
             pg.wait_for_timeout(5000)
         pg.mouse.move(900, 500)  # close the flyout menu
         pg.wait_for_timeout(800)
-        pg.locator("a:visible", has_text=tab).first.click(timeout=60000)
-        pg.wait_for_selector(wait_sel, timeout=90000)
+        link = pg.locator("a:visible", has_text=tab).first
+        link.click(timeout=60000)
+        # Wait for the list to load, but stop early if the tab itself says the list is empty,
+        # e.g. "Pending CBAC List (0)": there is nothing to wait for.
+        for waited in range(180):
+            if pg.locator(wait_sel).count():
+                break
+            if waited >= 12:
+                try:
+                    if re.search(r"\(\s*0\s*\)", link.inner_text(timeout=2000)):
+                        self.log(f"  '{tab}' is empty - no patients are waiting there.")
+                        break
+                except Exception:
+                    pass
+            pg.wait_for_timeout(500)
+        else:
+            raise PWTimeout(f"The '{tab}' list did not load.")
         pg.wait_for_timeout(500)
 
     def search_list(self, query):
